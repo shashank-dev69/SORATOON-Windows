@@ -23,11 +23,19 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import org.objectweb.asm.ClassReader
+import org.objectweb.asm.ClassVisitor
+import org.objectweb.asm.ClassWriter
+import org.objectweb.asm.MethodVisitor
+import org.objectweb.asm.Opcodes
 import java.io.File
+import java.io.FileOutputStream
 import java.net.URL
 import java.net.URLClassLoader
 import java.util.concurrent.TimeUnit
+import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
+import java.util.zip.ZipOutputStream
 
 data class ExtractedMedia(
     val links: List<ExtractorLink>,
@@ -42,7 +50,7 @@ data class Cs3Manifest(
     val requiresResources: Boolean = false
 )
 
-class DesktopPluginRuntime(private val appContext: Context = Context(AppDataDir)) {
+class DesktopPluginRuntime(private val appContext: Context = androidx.appcompat.app.AppCompatActivity()) {
 
     companion object {
         private const val CASTLE_URL =
@@ -74,6 +82,8 @@ class DesktopPluginRuntime(private val appContext: Context = Context(AppDataDir)
     private val loadedPlugins = mutableMapOf<String, BasePlugin>()
 
     init {
+        CloudStreamApp.context = appContext
+        CommonActivity.activity = appContext as? android.app.Activity ?: androidx.appcompat.app.AppCompatActivity()
         runCatching {
             val mainKt = Class.forName("com.lagradost.cloudstream3.MainActivityKt")
             val csApp = mainKt.getDeclaredMethod("getApp").invoke(null)
@@ -115,19 +125,24 @@ class DesktopPluginRuntime(private val appContext: Context = Context(AppDataDir)
 
     private fun ensureAndLoadPlugin(name: String, cs3Url: String, version: Int) {
         val cs3File = File(pluginsDir, "$name.cs3")
-        val jarFile = File(jarDir, "${name}_v$version.jar")
+        val jarFile = File(jarDir, "${name}_v${version}_jvm2.jar")
         if (!cs3File.exists() || !jarFile.exists()) {
-            val bytes = http.newCall(Request.Builder().url(cs3Url).header("User-Agent", USER_AGENT).build())
-                .execute().use { resp ->
-                    if (!resp.isSuccessful) error("HTTP ${resp.code} fetching $name")
-                    resp.body?.bytes() ?: error("Empty $name plugin")
-                }
-            cs3File.writeBytes(bytes)
+            if (!cs3File.exists()) {
+                val bytes = http.newCall(Request.Builder().url(cs3Url).header("User-Agent", USER_AGENT).build())
+                    .execute().use { resp ->
+                        if (!resp.isSuccessful) error("HTTP ${resp.code} fetching $name")
+                        resp.body?.bytes() ?: error("Empty $name plugin")
+                    }
+                cs3File.writeBytes(bytes)
+            }
 
-            // Convert classes.dex inside .cs3 to JVM .jar via dex2jar
+            // Convert classes.dex inside .cs3 to JVM .jar via dex2jar, then patch runBlockingK -> runBlocking
+            val rawJar = File(jarDir, "${name}_v${version}_raw.jar")
             val dexBytes = ZipUtil.readDex(cs3File)
             val reader = DexFileReader(dexBytes)
-            Dex2jar.from(reader).reUseReg(false).topoLogicalSort().to(jarFile.toPath())
+            Dex2jar.from(reader).reUseReg(false).topoLogicalSort().to(rawJar.toPath())
+            patchJarForJvm(rawJar, jarFile)
+            rawJar.delete()
         }
 
         val manifest = ZipFile(cs3File).use { zip ->
@@ -195,4 +210,56 @@ class DesktopPluginRuntime(private val appContext: Context = Context(AppDataDir)
                 ExtractedMedia(links = links.toList(), subtitles = subs.toList())
             }
         }
+
+    private fun patchJarForJvm(rawJar: File, outJar: File) {
+        ZipFile(rawJar).use { zin ->
+            ZipOutputStream(FileOutputStream(outJar)).use { zout ->
+                val entries = zin.entries()
+                while (entries.hasMoreElements()) {
+                    val entry = entries.nextElement()
+                    val bytes = zin.getInputStream(entry).readBytes()
+                    val outBytes = if (entry.name.endsWith(".class")) {
+                        runCatching {
+                            val cr = ClassReader(bytes)
+                            val cw = ClassWriter(0)
+                            val cv = object : ClassVisitor(Opcodes.ASM9, cw) {
+                                override fun visitMethod(
+                                    access: Int,
+                                    name: String?,
+                                    descriptor: String?,
+                                    signature: String?,
+                                    exceptions: Array<out String>?
+                                ): MethodVisitor {
+                                    val mv = super.visitMethod(access, name, descriptor, signature, exceptions)
+                                    return object : MethodVisitor(Opcodes.ASM9, mv) {
+                                        override fun visitMethodInsn(
+                                            opcode: Int,
+                                            owner: String?,
+                                            mName: String?,
+                                            mDesc: String?,
+                                            isInterface: Boolean
+                                        ) {
+                                            val patchedName = if (owner == "kotlinx/coroutines/BuildersKt" && mName == "runBlockingK") {
+                                                "runBlocking"
+                                            } else {
+                                                mName
+                                            }
+                                            super.visitMethodInsn(opcode, owner, patchedName, mDesc, isInterface)
+                                        }
+                                    }
+                                }
+                            }
+                            cr.accept(cv, 0)
+                            cw.toByteArray()
+                        }.getOrDefault(bytes)
+                    } else {
+                        bytes
+                    }
+                    zout.putNextEntry(ZipEntry(entry.name))
+                    zout.write(outBytes)
+                    zout.closeEntry()
+                }
+            }
+        }
+    }
 }
