@@ -125,14 +125,26 @@ fun DesktopVideoPlayerOverlay(
             }
         }
         mp?.events()?.addMediaPlayerEventListener(listener)
-        if (mp != null && currentStream != null) {
-            playStream(currentIndex, payload.startPositionMs, resetTried = true)
-        }
         onDispose {
             persistProgress()
             mp?.events()?.removeMediaPlayerEventListener(listener)
             runCatching { mp?.controls()?.stop() }
             runCatching { mediaComponent?.release() }
+        }
+    }
+
+    LaunchedEffect(mediaComponent, payload.watchId) {
+        val comp = mediaComponent ?: return@LaunchedEffect
+        val surface = comp.videoSurfaceComponent()
+        var waited = 0
+        while (!surface.isDisplayable && waited < 5000) {
+            delay(40)
+            waited += 40
+        }
+        if (surface.isDisplayable && currentStream != null) {
+            javax.swing.SwingUtilities.invokeLater {
+                playStream(currentIndex, payload.startPositionMs, resetTried = true)
+            }
         }
     }
 

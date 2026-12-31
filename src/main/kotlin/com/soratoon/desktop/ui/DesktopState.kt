@@ -254,9 +254,7 @@ class SoratoonDesktopController {
             _searching.value = false
             return
         }
-        val baseTargets = _selectedProvider.value?.let { listOf(it) } ?: providers.value
-        val secondary = if (_contentMode.value == ContentMode.EVERYTHING) findSecondaryBackend(baseTargets.firstOrNull()) else null
-        val targets = (baseTargets + listOfNotNull(secondary)).distinctBy { System.identityHashCode(it) }
+        val targets = _selectedProvider.value?.let { listOf(it) } ?: providers.value
         if (targets.isEmpty()) return
 
         searchJob = scope.launch {
@@ -282,7 +280,7 @@ class SoratoonDesktopController {
                     }
                 }
             }
-            val primary = baseTargets.firstOrNull()
+            val primary = targets.firstOrNull()
             if (primary != null) {
                 _homeLists.value.flatMap { it.list }.filter { it.name.contains(q, true) }.forEach { item ->
                     val owner = providers.value.firstOrNull { item.apiName.isNotBlank() && it.name.equals(item.apiName, true) } ?: primary
