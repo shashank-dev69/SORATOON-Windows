@@ -53,6 +53,8 @@ data class Cs3Manifest(
 class DesktopPluginRuntime(private val appContext: Context = androidx.appcompat.app.AppCompatActivity()) {
 
     companion object {
+        private const val CINETV_URL =
+            "https://raw.githubusercontent.com/NivinCNC/CNCVerse-Cloud-Stream-Extension/builds/CineTvProvider.cs3"
         private const val CASTLE_URL =
             "https://raw.githubusercontent.com/NivinCNC/CNCVerse-Cloud-Stream-Extension/builds/CastleTvProvider.cs3"
         private const val MOVIEBOX_URL =
@@ -102,21 +104,25 @@ class DesktopPluginRuntime(private val appContext: Context = androidx.appcompat.
         runCatching {
             val cfg = RemoteConfigManager.fetchRemoteConfig()
             val castleUrl = cfg.everythingPluginUrl
-                .takeIf { it.isNotBlank() && !it.contains("moviebox", ignoreCase = true) && !it.contains("phisher", ignoreCase = true) }
+                .takeIf { it.isNotBlank() && !it.contains("moviebox", ignoreCase = true) && !it.contains("phisher", ignoreCase = true) && !it.contains("cinetv", ignoreCase = true) }
                 ?: CASTLE_URL
             val toonUrl = cfg.animePluginUrl.ifBlank { TOONSTREAM_URL }
             val errors = mutableListOf<String>()
 
-            // 1. Load CastleTV first as primary
-            runCatching { ensureAndLoadPlugin("CastleTvProvider", castleUrl, cfg.everythingPluginVersion) }
+            // 1. Load CineTV FIRST as main provider
+            runCatching { ensureAndLoadPlugin("CineTvProvider", CINETV_URL, 37) }
                 .onFailure {
-                    val msg = "CastleTV: ${it.javaClass.simpleName}: ${it.message}"
+                    val msg = "CineTV: ${it.javaClass.simpleName}: ${it.message}"
                     errors += msg
                     _status.value = msg
                 }
 
-            // 2. Load MovieBox backend + Toonstream in parallel
+            // 2. Load CastleTV (2nd), MovieBox (3rd), and Toonstream (Anime) in parallel
             coroutineScope {
+                val castleDef = async {
+                    runCatching { ensureAndLoadPlugin("CastleTvProvider", castleUrl, 48) }
+                        .onFailure { errors += "CastleTV: ${it.javaClass.simpleName}: ${it.message}" }
+                }
                 val mbDef = async {
                     runCatching { ensureAndLoadPlugin("MovieBoxProvider", MOVIEBOX_URL, 58) }
                         .onFailure { errors += "MovieBox: ${it.javaClass.simpleName}: ${it.message}" }
@@ -125,6 +131,7 @@ class DesktopPluginRuntime(private val appContext: Context = androidx.appcompat.
                     runCatching { ensureAndLoadPlugin("Toonstream", toonUrl, cfg.animePluginVersion) }
                         .onFailure { errors += "Toonstream: ${it.javaClass.simpleName}: ${it.message}" }
                 }
+                castleDef.await()
                 mbDef.await()
                 toonDef.await()
             }

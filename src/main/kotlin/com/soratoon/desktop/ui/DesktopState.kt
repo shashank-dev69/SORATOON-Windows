@@ -136,6 +136,11 @@ class SoratoonDesktopController {
         }
     }
 
+    private fun isCineTvProvider(p: MainAPI): Boolean =
+        p.javaClass.name.contains("CineTvProvider", ignoreCase = true) ||
+            p.name.contains("cinetv", ignoreCase = true) ||
+            (p.sourcePlugin?.contains("cinetv", ignoreCase = true) == true)
+
     private fun isCastleProvider(p: MainAPI): Boolean =
         p.javaClass.name.contains("CastleTvProvider", ignoreCase = true) ||
             p.name.contains("castle", ignoreCase = true) ||
@@ -146,17 +151,21 @@ class SoratoonDesktopController {
             p.name.contains("moviebox", ignoreCase = true) ||
             (p.sourcePlugin?.contains("moviebox", ignoreCase = true) == true)
 
-    private fun findSecondaryBackend(exclude: MainAPI? = null): MainAPI? {
-        if (exclude != null && isCastleProvider(exclude)) {
-            return providers.value.firstOrNull { it !== exclude && isMovieBoxProvider(it) }
-        }
-        return providers.value.firstOrNull { it !== exclude && isCastleProvider(it) }
-            ?: providers.value.firstOrNull { it !== exclude && isMovieBoxProvider(it) }
+    private fun findSecondaryBackends(exclude: MainAPI? = null): List<MainAPI> {
+        val list = providers.value
+        val cine = list.firstOrNull { it !== exclude && isCineTvProvider(it) }
+        val castle = list.firstOrNull { it !== exclude && isCastleProvider(it) }
+        val mb = list.firstOrNull { it !== exclude && isMovieBoxProvider(it) }
+        return listOfNotNull(cine, castle, mb).distinctBy { System.identityHashCode(it) }
     }
 
+    private fun findSecondaryBackend(exclude: MainAPI? = null): MainAPI? =
+        findSecondaryBackends(exclude).firstOrNull()
+
     private fun backendSourceTag(p: MainAPI): String = when {
-        isMovieBoxProvider(p) -> "MovieBox"
+        isCineTvProvider(p) -> "CineTV"
         isCastleProvider(p) -> "CastleTV"
+        isMovieBoxProvider(p) -> "MovieBox"
         else -> p.name.ifBlank { "Backup" }
     }
 
@@ -165,7 +174,8 @@ class SoratoonDesktopController {
             it.name.contains("toonstream", ignoreCase = true) ||
                 (it.sourcePlugin?.contains("toonstream", ignoreCase = true) == true)
         }
-        ContentMode.EVERYTHING -> list.firstOrNull { isCastleProvider(it) }
+        ContentMode.EVERYTHING -> list.firstOrNull { isCineTvProvider(it) }
+            ?: list.firstOrNull { isCastleProvider(it) }
             ?: list.firstOrNull { isMovieBoxProvider(it) }
     }
 
@@ -228,7 +238,12 @@ class SoratoonDesktopController {
                 .onSuccess { list ->
                     if (_contentMode.value == expectedMode && _selectedProvider.value?.name == target.name) {
                         val effective = if (expectedMode == ContentMode.EVERYTHING && list.isEmpty()) {
-                            findSecondaryBackend(exclude = target)?.let { runtime.fetchHomePage(it).getOrNull() }.orEmpty()
+                            var fb: List<HomePageList> = emptyList()
+                            for (bk in findSecondaryBackends(exclude = target)) {
+                                val res = runtime.fetchHomePage(bk).getOrNull().orEmpty()
+                                if (res.isNotEmpty()) { fb = res; break }
+                            }
+                            fb
                         } else list
                         _homeLists.value = effective
                             .filterNot { isAdultSection(it.name) }
@@ -308,18 +323,20 @@ class SoratoonDesktopController {
             var activeProvider = resolved
             var detailRes = runtime.loadDetails(activeProvider, item.url)
             if ((detailRes.isFailure || detailRes.getOrNull() == null) && _contentMode.value == ContentMode.EVERYTHING) {
-                val backup = findSecondaryBackend(exclude = activeProvider)
-                if (backup != null) {
+                val norm = item.name.lowercase().replace(Regex("""\s*\(\d{4}\).*$"""), "").replace(Regex("""[^a-z0-9]"""), "")
+                for (backup in findSecondaryBackends(exclude = activeProvider)) {
                     val hits = runtime.searchProvider(backup, item.name).getOrNull().orEmpty()
-                    val norm = item.name.lowercase().replace(Regex("""\s*\(\d{4}\).*$"""), "").replace(Regex("""[^a-z0-9]"""), "")
                     val match = hits.firstOrNull {
                         it.name.lowercase().replace(Regex("""\s*\(\d{4}\).*$"""), "").replace(Regex("""[^a-z0-9]"""), "") == norm
+                    } ?: hits.firstOrNull {
+                        it.name.contains(item.name, ignoreCase = true)
                     }
                     if (match != null) {
                         val fb = runtime.loadDetails(backup, match.url)
                         if (fb.isSuccess && fb.getOrNull() != null) {
                             activeProvider = backup
                             detailRes = fb
+                            break
                         }
                     }
                 }
@@ -413,14 +430,16 @@ class SoratoonDesktopController {
         scope.launch {
             _extractState.value = ExtractState(title, loading = true)
             val mode = explicitMode ?: _contentMode.value.name
-            val backup = if (mode == ContentMode.EVERYTHING.name) findSecondaryBackend(provider) else null
+            val backups = if (mode == ContentMode.EVERYTHING.name) findSecondaryBackends(provider) else emptyList()
 
-            val (pRes, bRes) = coroutineScope {
+            val (pRes, bResults) = coroutineScope {
                 val pDef = async { runtime.extractLinks(provider, data) }
-                val bDef = backup?.let { bk ->
-                    async { withTimeoutOrNull(8_000L) { runCatching { extractViaBackend(bk, title, data) }.getOrNull() } }
+                val bDefs = backups.map { bk ->
+                    async {
+                        bk to withTimeoutOrNull(8_000L) { runCatching { extractViaBackend(bk, title, data) }.getOrNull() }
+                    }
                 }
-                pDef.await() to bDef?.await()
+                pDef.await() to bDefs.awaitAll()
             }
 
             fun mapLinks(m: ExtractedMedia, tag: String? = null) = m.links.map { link ->
@@ -431,20 +450,24 @@ class SoratoonDesktopController {
             }
 
             val pMedia = pRes.getOrNull()
-            val bMedia = bRes?.getOrNull()
-            val pOpts = pMedia?.let { mapLinks(it) }.orEmpty()
-            val bOpts = bMedia?.let { mapLinks(it, backup?.let(::backendSourceTag) ?: "MovieBox") }.orEmpty()
+            val pTag = backendSourceTag(provider)
+            val pOpts = pMedia?.let { mapLinks(it, pTag) }.orEmpty()
             val seen = hashSetOf<String>()
             val combined = buildList {
                 pOpts.forEach { if (seen.add(it.url)) add(it) }
-                bOpts.forEach { if (seen.add(it.url)) add(it) }
+                for ((bk, bRes) in bResults) {
+                    val bMedia = bRes?.getOrNull() ?: continue
+                    mapLinks(bMedia, backendSourceTag(bk)).forEach { if (seen.add(it.url)) add(it) }
+                }
             }
             if (combined.isEmpty()) {
                 _extractState.value = ExtractState(title, loading = false, error = pRes.exceptionOrNull()?.message ?: "No playable streams found.")
             } else {
                 val subs = buildList {
                     pMedia?.subtitles?.forEach { add(SubtitleOption(it.url, it.lang)) }
-                    bMedia?.subtitles?.forEach { s -> if (none { it.url == s.url }) add(SubtitleOption(s.url, s.lang)) }
+                    for ((_, bRes) in bResults) {
+                        bRes?.getOrNull()?.subtitles?.forEach { s -> if (none { it.url == s.url }) add(SubtitleOption(s.url, s.lang)) }
+                    }
                 }
                 val pref = AppSettings.defaultQuality.value.toIntOrNull()
                 val idx = if (pOpts.isNotEmpty()) {
@@ -503,27 +526,32 @@ class SoratoonDesktopController {
                 return if (filtered.isNotEmpty()) filtered else base
             }
 
-            val backup = if (_contentMode.value == ContentMode.EVERYTHING) findSecondaryBackend(provider) else null
+            val backups = if (_contentMode.value == ContentMode.EVERYTHING) findSecondaryBackends(provider) else emptyList()
             val pRes = runtime.extractLinks(provider, data)
             val pTag = backendSourceTag(provider)
             val pOpts = pRes.getOrNull()?.let { buildOpts(it) }?.map {
                 if (!it.label.contains(pTag, true)) it.copy(label = "$pTag • ${it.label}") else it
             }.orEmpty()
 
-            val bRes = backup?.let { bk ->
-                withTimeoutOrNull(if (pOpts.isEmpty()) 15_000L else 10_000L) {
-                    runCatching { extractViaBackend(bk, title, data) }.getOrNull()
-                }
+            val bResults = coroutineScope {
+                backups.map { bk ->
+                    async {
+                        bk to withTimeoutOrNull(if (pOpts.isEmpty()) 15_000L else 10_000L) {
+                            runCatching { extractViaBackend(bk, title, data) }.getOrNull()
+                        }
+                    }
+                }.awaitAll()
             }
-            val bTag = backup?.let(::backendSourceTag) ?: "MovieBox"
-            val bOpts = bRes?.getOrNull()?.let { buildOpts(it) }?.map {
-                if (!it.label.contains(bTag, true)) it.copy(label = "$bTag • ${it.label}") else it
-            }.orEmpty()
 
             val seen = hashSetOf<String>()
             val finalOpts = buildList {
                 pOpts.forEach { if (seen.add(it.url)) add(it) }
-                bOpts.forEach { if (seen.add(it.url)) add(it) }
+                for ((bk, bRes) in bResults) {
+                    val bTag = backendSourceTag(bk)
+                    bRes?.getOrNull()?.let { buildOpts(it) }?.map {
+                        if (!it.label.contains(bTag, true)) it.copy(label = "$bTag • ${it.label}") else it
+                    }?.forEach { if (seen.add(it.url)) add(it) }
+                }
             }
             if (finalOpts.isNotEmpty()) {
                 _downloadPickerState.value = DownloadPickerState(title, posterUrl, loading = false, options = finalOpts)
