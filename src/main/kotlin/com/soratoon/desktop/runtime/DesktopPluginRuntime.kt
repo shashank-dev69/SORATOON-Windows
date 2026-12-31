@@ -105,20 +105,34 @@ class DesktopPluginRuntime(private val appContext: Context = androidx.appcompat.
                 .takeIf { it.isNotBlank() && !it.contains("moviebox", ignoreCase = true) && !it.contains("phisher", ignoreCase = true) }
                 ?: CASTLE_URL
             val toonUrl = cfg.animePluginUrl.ifBlank { TOONSTREAM_URL }
+            val errors = mutableListOf<String>()
 
             // 1. Load CastleTV first as primary
             runCatching { ensureAndLoadPlugin("CastleTvProvider", castleUrl, cfg.everythingPluginVersion) }
-                .onFailure { _status.value = "CastleTV load failed: ${it.message}" }
+                .onFailure {
+                    val msg = "CastleTV: ${it.javaClass.simpleName}: ${it.message}"
+                    errors += msg
+                    _status.value = msg
+                }
 
             // 2. Load MovieBox backend + Toonstream in parallel
             coroutineScope {
-                val mbDef = async { runCatching { ensureAndLoadPlugin("MovieBoxProvider", MOVIEBOX_URL, 58) } }
-                val toonDef = async { runCatching { ensureAndLoadPlugin("Toonstream", toonUrl, cfg.animePluginVersion) } }
+                val mbDef = async {
+                    runCatching { ensureAndLoadPlugin("MovieBoxProvider", MOVIEBOX_URL, 58) }
+                        .onFailure { errors += "MovieBox: ${it.javaClass.simpleName}: ${it.message}" }
+                }
+                val toonDef = async {
+                    runCatching { ensureAndLoadPlugin("Toonstream", toonUrl, cfg.animePluginVersion) }
+                        .onFailure { errors += "Toonstream: ${it.javaClass.simpleName}: ${it.message}" }
+                }
                 mbDef.await()
                 toonDef.await()
             }
 
             _providers.value = APIHolder.allProviders.toList()
+            if (_providers.value.isEmpty() && errors.isNotEmpty()) {
+                error(errors.joinToString(" | "))
+            }
             _providers.value
         }
     }

@@ -57,6 +57,7 @@ compose.desktop {
             packageVersion = "1.0.10"
             description = "SORATOON Desktop - Anime, Movies & Series Player"
             vendor = "Shashank"
+            includeAllModules = true
 
             windows {
                 iconFile.set(project.file("src/main/resources/soratoon.ico"))
