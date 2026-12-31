@@ -156,7 +156,11 @@ fun SoratoonDesktopApp(vm: SoratoonDesktopController) {
         }
     }
 
-    val accent = if (contentMode == ContentMode.ANIME) CrunchyrollOrange else NetflixRed
+    val accent = when (contentMode) {
+        ContentMode.ANIME -> CrunchyrollOrange
+        ContentMode.LIVE_CHANNELS -> Color(0xFF38BDF8)
+        ContentMode.EVERYTHING -> NetflixRed
+    }
 
     Box(modifier = Modifier.fillMaxSize().background(Color(0xFF0A0A0D))) {
         Scaffold(
@@ -202,6 +206,10 @@ fun SoratoonDesktopApp(vm: SoratoonDesktopController) {
                                 DropdownMenuItem(
                                     text = { Text("EVERYTHING", fontWeight = FontWeight.Bold, color = if (contentMode == ContentMode.EVERYTHING) NetflixRed else Color.White) },
                                     onClick = { vm.setContentMode(ContentMode.EVERYTHING); modeMenuExpanded = false }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("LIVE CHANNELS", fontWeight = FontWeight.Bold, color = if (contentMode == ContentMode.LIVE_CHANNELS) Color(0xFF38BDF8) else Color.White) },
+                                    onClick = { vm.setContentMode(ContentMode.LIVE_CHANNELS); modeMenuExpanded = false }
                                 )
                             }
                         }
@@ -313,7 +321,77 @@ fun DesktopHomeTab(vm: SoratoonDesktopController) {
     val bootstrapError by vm.bootstrapError.collectAsState()
     val contentMode by vm.contentMode.collectAsState()
     val continueList by vm.continueWatching.collectAsState()
-    val accent = if (contentMode == ContentMode.ANIME) CrunchyrollOrange else NetflixRed
+    val m3uPlaylist by vm.m3uPlaylist.collectAsState()
+    val m3uLoading by vm.m3uLoading.collectAsState()
+    val m3uError by vm.m3uError.collectAsState()
+    val selectedCat by vm.selectedLiveCategory.collectAsState()
+    val accent = when (contentMode) {
+        ContentMode.ANIME -> CrunchyrollOrange
+        ContentMode.LIVE_CHANNELS -> Color(0xFF38BDF8)
+        ContentMode.EVERYTHING -> NetflixRed
+    }
+
+    if (contentMode == ContentMode.LIVE_CHANNELS) {
+        Column(modifier = Modifier.fillMaxSize().padding(top = 8.dp)) {
+            val categories = m3uPlaylist?.categories.orEmpty()
+            if (categories.isNotEmpty()) {
+                LazyRow(
+                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    item {
+                        FilterChip(
+                            selected = selectedCat == null,
+                            onClick = { vm.setSelectedLiveCategory(null) },
+                            label = { Text("All (${categories.size})") }
+                        )
+                    }
+                    items(categories) { cat ->
+                        FilterChip(
+                            selected = selectedCat == cat,
+                            onClick = { vm.setSelectedLiveCategory(if (selectedCat == cat) null else cat) },
+                            label = { Text(cat) }
+                        )
+                    }
+                }
+            }
+            when {
+                m3uLoading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(color = accent)
+                }
+                m3uError != null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(m3uError!!, color = Color(0xFFFF6B6B))
+                        Button(onClick = { vm.setContentMode(ContentMode.LIVE_CHANNELS) }) { Text("Retry") }
+                    }
+                }
+                else -> {
+                    val channels = if (selectedCat != null) m3uPlaylist?.channelsByCategory?.get(selectedCat).orEmpty()
+                    else m3uPlaylist?.allChannels.orEmpty()
+                    LazyVerticalGrid(
+                        columns = GridCells.Adaptive(minSize = 140.dp),
+                        contentPadding = PaddingValues(12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(14.dp),
+                        modifier = Modifier.fillMaxSize()
+                    ) {
+                        items(channels, key = { "${it.group}_${it.name}_${it.streams.firstOrNull()?.url.orEmpty()}" }) { ch ->
+                            Column(
+                                modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
+                                    .background(Color(0xFF14141B)).clickable { vm.playM3uChannel(ch) }.padding(10.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+                                RemoteImage(ch.logoUrl, ch.name, modifier = Modifier.size(68.dp).clip(RoundedCornerShape(8.dp)), contentScale = ContentScale.Fit)
+                                Spacer(Modifier.height(6.dp))
+                                Text(ch.name, color = Color.White, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall, textAlign = TextAlign.Center)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return
+    }
 
     if (selected == null || bootstrapping || (loading && homeLists.isEmpty())) {
         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -444,15 +522,23 @@ fun DesktopMediaCard(item: SearchResponse, fillWidth: Boolean = false, onClick: 
 
 @Composable
 fun DesktopSearchTab(vm: SoratoonDesktopController) {
-    var query by remember { mutableStateOf("") }
-    val results by vm.searchResults.collectAsState()
-    val searching by vm.searching.collectAsState()
     val contentMode by vm.contentMode.collectAsState()
-    val accent = if (contentMode == ContentMode.ANIME) CrunchyrollOrange else NetflixRed
+    var query by remember(contentMode) { mutableStateOf("") }
+    val results by vm.searchResults.collectAsState()
+    val liveResults by vm.liveSearchResults.collectAsState()
+    val m3uPlaylist by vm.m3uPlaylist.collectAsState()
+    val searching by vm.searching.collectAsState()
+    val accent = when (contentMode) {
+        ContentMode.ANIME -> CrunchyrollOrange
+        ContentMode.LIVE_CHANNELS -> Color(0xFF38BDF8)
+        ContentMode.EVERYTHING -> NetflixRed
+    }
 
     LaunchedEffect(query, contentMode) {
         val q = query.trim()
-        if (q.length >= 3) {
+        if (contentMode == ContentMode.LIVE_CHANNELS) {
+            vm.search(q)
+        } else if (q.length >= 3) {
             delay(350)
             vm.search(q)
         } else if (q.isEmpty()) {
@@ -460,12 +546,18 @@ fun DesktopSearchTab(vm: SoratoonDesktopController) {
         }
     }
 
+    val placeholder = when (contentMode) {
+        ContentMode.ANIME -> "Search anime..."
+        ContentMode.LIVE_CHANNELS -> "Search live channels..."
+        ContentMode.EVERYTHING -> "Search movies & series..."
+    }
+
     Column(modifier = Modifier.fillMaxSize().padding(top = 12.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             OutlinedTextField(
                 value = query,
                 onValueChange = { query = it },
-                placeholder = { Text(if (contentMode == ContentMode.ANIME) "Search anime..." else "Search movies & series...") },
+                placeholder = { Text(placeholder) },
                 singleLine = true,
                 modifier = Modifier.weight(1f).onPreviewKeyEvent {
                     if (it.type == KeyEventType.KeyDown && it.key == Key.Enter) {
@@ -482,7 +574,26 @@ fun DesktopSearchTab(vm: SoratoonDesktopController) {
             }
         }
         Spacer(Modifier.height(14.dp))
-        if (searching) {
+        if (contentMode == ContentMode.LIVE_CHANNELS) {
+            val channels = if (query.isBlank()) m3uPlaylist?.allChannels.orEmpty() else liveResults
+            LazyVerticalGrid(
+                columns = GridCells.Adaptive(minSize = 140.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                items(channels, key = { "${it.group}_${it.name}_${it.streams.firstOrNull()?.url.orEmpty()}" }) { ch ->
+                    Column(
+                        modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
+                            .background(Color(0xFF14141B)).clickable { vm.playM3uChannel(ch) }.padding(10.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        RemoteImage(ch.logoUrl, ch.name, modifier = Modifier.size(68.dp).clip(RoundedCornerShape(8.dp)), contentScale = ContentScale.Fit)
+                        Spacer(Modifier.height(6.dp))
+                        Text(ch.name, color = Color.White, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall, textAlign = TextAlign.Center)
+                    }
+                }
+            }
+        } else if (searching) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator(color = accent) }
         } else {
             LazyVerticalGrid(

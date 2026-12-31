@@ -92,7 +92,8 @@ data class SoratoonRemoteConfig(
     val everythingPluginVersion: Int = 48,
     val animeRepoUrl: String = "https://raw.githubusercontent.com/phisher98/cloudstream-extensions-phisher/builds/repo.json",
     val animePluginUrl: String = "https://raw.githubusercontent.com/phisher98/cloudstream-extensions-phisher/builds/Toonstream.cs3",
-    val animePluginVersion: Int = 16
+    val animePluginVersion: Int = 16,
+    val liveM3uUrl: String = "https://premiumplugx.live/stb/playlist.php"
 )
 
 object RemoteConfigManager {
@@ -649,3 +650,153 @@ object DesktopDownloadManager {
 
     fun formatSpeed(bps: Long): String = if (bps <= 0) "" else "${formatBytes(bps)}/s"
 }
+
+data class M3uChannel(
+    val name: String,
+    val group: String,
+    val logoUrl: String? = null,
+    val streams: List<StreamOption>
+)
+
+data class M3uPlaylistResult(
+    val categories: List<String>,
+    val channelsByCategory: Map<String, List<M3uChannel>>,
+    val allChannels: List<M3uChannel>
+)
+
+object M3uPlaylistLoader {
+    private val http = OkHttpClient.Builder()
+        .dns(CloudflareDns)
+        .followRedirects(true)
+        .followSslRedirects(true)
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(25, TimeUnit.SECONDS)
+        .build()
+
+    suspend fun loadPlaylist(url: String): Result<M3uPlaylistResult> = withContext(Dispatchers.IO) {
+        runCatching {
+            val req = Request.Builder()
+                .url(url.trim())
+                .header("User-Agent", "TiviMate/4.7.0")
+                .build()
+            val body = http.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) error("HTTP ${resp.code} loading live channels")
+                resp.body?.string().orEmpty()
+            }
+            parse(body)
+        }
+    }
+
+    private fun extractAttr(line: String, attr: String): String? =
+        Regex("""$attr="([^"]*)"""", RegexOption.IGNORE_CASE).find(line)?.groupValues?.getOrNull(1)
+
+    fun parse(content: String): M3uPlaylistResult {
+        val grouped = LinkedHashMap<String, MutableList<M3uChannel>>()
+        var pendingName = ""
+        var pendingGroup = "General"
+        var pendingLogo: String? = null
+        var pendingUserAgent: String? = null
+        var pendingReferer: String? = null
+        var pendingHeaders = mutableMapOf<String, String>()
+        var pendingDrmKey: String? = null
+
+        fun reset() {
+            pendingName = ""
+            pendingGroup = "General"
+            pendingLogo = null
+            pendingUserAgent = null
+            pendingReferer = null
+            pendingHeaders = mutableMapOf()
+            pendingDrmKey = null
+        }
+
+        for (rawLine in content.lineSequence()) {
+            val line = rawLine.trim()
+            if (line.isEmpty()) continue
+            when {
+                line.startsWith("#KODIPROP:", true) -> {
+                    val prop = line.substringAfter(":")
+                    val key = prop.substringBefore("=").trim()
+                    val value = prop.substringAfter("=", "").trim()
+                    when {
+                        key.equals("inputstream.adaptive.license_key", true) -> pendingDrmKey = value
+                        key.equals("inputstream.adaptive.stream_headers", true) -> {
+                            value.split("&").forEach { pair ->
+                                val hKey = pair.substringBefore("=").trim()
+                                val hVal = pair.substringAfter("=", "").trim()
+                                if (hKey.isNotBlank() && hVal.isNotBlank()) pendingHeaders[hKey] = hVal
+                            }
+                        }
+                    }
+                }
+                line.startsWith("#EXTVLCOPT:", true) -> {
+                    val opt = line.substringAfter(":")
+                    val key = opt.substringBefore("=").trim().lowercase()
+                    val value = opt.substringAfter("=", "").trim()
+                    when (key) {
+                        "http-user-agent" -> if (value.isNotBlank()) pendingUserAgent = value
+                        "http-referrer", "http-referer" -> if (value.isNotBlank()) pendingReferer = value
+                    }
+                }
+                line.startsWith("#EXTINF:", true) -> {
+                    val afterComma = line.substringAfterLast(",", "").trim()
+                    val attrPart = line.substringBeforeLast(",", line)
+                    pendingName = extractAttr(attrPart, "tvg-name")?.takeIf { it.isNotBlank() }
+                        ?: afterComma.ifBlank { "Live Channel" }
+                    pendingGroup = extractAttr(attrPart, "group-title")?.takeIf { it.isNotBlank() } ?: "General"
+                    pendingLogo = extractAttr(attrPart, "tvg-logo")?.takeIf { it.isNotBlank() }
+                }
+                !line.startsWith("#") -> {
+                    if (line.startsWith("http://", true) || line.startsWith("https://", true)) {
+                        val isDash = line.contains(".mpd", true)
+                        val headers = buildMap {
+                            if (!pendingUserAgent.isNullOrBlank()) put("User-Agent", pendingUserAgent!!)
+                            pendingHeaders.forEach { (k, v) ->
+                                val norm = when (k.lowercase()) {
+                                    "cookie" -> "Cookie"
+                                    "user-agent" -> "User-Agent"
+                                    "referer", "referrer" -> "Referer"
+                                    else -> k
+                                }
+                                put(norm, v)
+                            }
+                        }
+                        var drmKid: String? = null
+                        var drmKey: String? = null
+                        var drmLicenseUrl: String? = null
+                        val rawLic = pendingDrmKey
+                        if (!rawLic.isNullOrBlank()) {
+                            if (rawLic.startsWith("http", true)) {
+                                drmLicenseUrl = rawLic.trim()
+                            } else if (rawLic.contains(":")) {
+                                val firstPair = rawLic.substringBefore(",").split(":", limit = 2)
+                                drmKid = firstPair.getOrNull(0)?.trim()
+                                drmKey = firstPair.getOrNull(1)?.trim()
+                            }
+                        }
+                        val opt = StreamOption(
+                            url = line,
+                            label = "$pendingName (${if (isDash) "DASH" else "HLS"})",
+                            quality = if (isDash) 1080 else 720,
+                            referer = pendingReferer,
+                            headers = headers,
+                            drmKid = drmKid,
+                            drmKey = drmKey,
+                            drmLicenseUrl = drmLicenseUrl,
+                            isDash = isDash
+                        )
+                        val list = grouped.getOrPut(pendingGroup) { mutableListOf() }
+                        list.add(M3uChannel(name = pendingName.ifBlank { "Live Channel" }, group = pendingGroup, logoUrl = pendingLogo, streams = listOf(opt)))
+                    }
+                    reset()
+                }
+            }
+        }
+        return M3uPlaylistResult(
+            categories = grouped.keys.toList(),
+            channelsByCategory = grouped,
+            allChannels = grouped.values.flatten()
+        )
+    }
+}
+

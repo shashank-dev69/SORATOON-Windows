@@ -53,14 +53,25 @@ data class Cs3Manifest(
 class DesktopPluginRuntime(private val appContext: Context = androidx.appcompat.app.AppCompatActivity()) {
 
     companion object {
-        private const val CINETV_URL =
-            "https://raw.githubusercontent.com/NivinCNC/CNCVerse-Cloud-Stream-Extension/builds/CineTvProvider.cs3"
-        private const val CASTLE_URL =
-            "https://raw.githubusercontent.com/NivinCNC/CNCVerse-Cloud-Stream-Extension/builds/CastleTvProvider.cs3"
-        private const val MOVIEBOX_URL =
-            "https://raw.githubusercontent.com/NivinCNC/CNCVerse-Cloud-Stream-Extension/builds/MovieBoxProvider.cs3"
+        const val PHISHER_MOVIEBOX_NAME = "MovieBoxProvider"
+        const val PHISHER_MOVIEBOX_VERSION = 56
+        private const val PHISHER_MOVIEBOX_URL =
+            "https://raw.githubusercontent.com/phisher98/cloudstream-extensions-phisher/builds/MovieBoxProvider.cs3"
+        const val MOVIEBOX_API_HOST = "https://api5.aoneroom.com"
         private const val TOONSTREAM_URL =
             "https://raw.githubusercontent.com/phisher98/cloudstream-extensions-phisher/builds/Toonstream.cs3"
+    }
+
+    private fun configureMovieBoxHost() {
+        val prefNames = listOf("MovieBoxProvider", "rebuild_preference", "Cloudstream3", "soratoon_preferences")
+        for (name in prefNames) {
+            runCatching {
+                appContext.getSharedPreferences(name, Context.MODE_PRIVATE)
+                    .edit()
+                    .putString("moviebox_host", MOVIEBOX_API_HOST)
+                    .commit()
+            }
+        }
     }
 
     private val json = Json { ignoreUnknownKeys = true; isLenient = true; coerceInputValues = true }
@@ -103,35 +114,26 @@ class DesktopPluginRuntime(private val appContext: Context = androidx.appcompat.
     suspend fun bootstrapPlugins(): Result<List<MainAPI>> = withContext(Dispatchers.IO) {
         runCatching {
             val cfg = RemoteConfigManager.fetchRemoteConfig()
-            val castleUrl = cfg.everythingPluginUrl
-                .takeIf { it.isNotBlank() && !it.contains("moviebox", ignoreCase = true) && !it.contains("phisher", ignoreCase = true) && !it.contains("cinetv", ignoreCase = true) }
-                ?: CASTLE_URL
             val toonUrl = cfg.animePluginUrl.ifBlank { TOONSTREAM_URL }
             val errors = mutableListOf<String>()
 
-            // 1. Load CineTV FIRST as main provider
-            runCatching { ensureAndLoadPlugin("CineTvProvider", CINETV_URL, 37) }
-                .onFailure {
-                    val msg = "CineTV: ${it.javaClass.simpleName}: ${it.message}"
-                    errors += msg
-                    _status.value = msg
-                }
+            // Pre-configure fastest MovieBox API host (api5.aoneroom.com)
+            configureMovieBoxHost()
 
-            // 2. Load CastleTV (2nd), MovieBox (3rd), and Toonstream (Anime) in parallel
+            // Load Phisher MovieBoxProvider (v56) + Toonstream (Anime) in parallel
             coroutineScope {
-                val castleDef = async {
-                    runCatching { ensureAndLoadPlugin("CastleTvProvider", castleUrl, 48) }
-                        .onFailure { errors += "CastleTV: ${it.javaClass.simpleName}: ${it.message}" }
-                }
                 val mbDef = async {
-                    runCatching { ensureAndLoadPlugin("MovieBoxProvider", MOVIEBOX_URL, 58) }
-                        .onFailure { errors += "MovieBox: ${it.javaClass.simpleName}: ${it.message}" }
+                    runCatching { ensureAndLoadPlugin(PHISHER_MOVIEBOX_NAME, PHISHER_MOVIEBOX_URL, PHISHER_MOVIEBOX_VERSION) }
+                        .onFailure {
+                            val msg = "MovieBox: ${it.javaClass.simpleName}: ${it.message}"
+                            errors += msg
+                            _status.value = msg
+                        }
                 }
                 val toonDef = async {
                     runCatching { ensureAndLoadPlugin("Toonstream", toonUrl, cfg.animePluginVersion) }
                         .onFailure { errors += "Toonstream: ${it.javaClass.simpleName}: ${it.message}" }
                 }
-                castleDef.await()
                 mbDef.await()
                 toonDef.await()
             }
@@ -226,7 +228,12 @@ class DesktopPluginRuntime(private val appContext: Context = androidx.appcompat.
                     data = data,
                     isCasting = false,
                     subtitleCallback = { sub -> synchronized(subs) { subs.add(sub) } },
-                    callback = { link -> synchronized(links) { links.add(link) } }
+                    callback = { link ->
+                        val u = link.url.trim()
+                        if (u.isNotBlank() && (u.startsWith("http://", true) || u.startsWith("https://", true))) {
+                            synchronized(links) { links.add(link) }
+                        }
+                    }
                 )
                 ExtractedMedia(links = links.toList(), subtitles = subs.toList())
             }

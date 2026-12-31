@@ -12,7 +12,8 @@ import kotlinx.coroutines.flow.asStateFlow
 
 enum class ContentMode(val label: String) {
     EVERYTHING("EVERYTHING"),
-    ANIME("ANIME")
+    ANIME("ANIME"),
+    LIVE_CHANNELS("LIVE CHANNELS")
 }
 
 data class DetailState(
@@ -80,6 +81,21 @@ class SoratoonDesktopController {
 
     private val _searchResults = MutableStateFlow<List<Pair<MainAPI, SearchResponse>>>(emptyList())
     val searchResults: StateFlow<List<Pair<MainAPI, SearchResponse>>> = _searchResults.asStateFlow()
+
+    private val _liveSearchResults = MutableStateFlow<List<M3uChannel>>(emptyList())
+    val liveSearchResults: StateFlow<List<M3uChannel>> = _liveSearchResults.asStateFlow()
+
+    private val _m3uPlaylist = MutableStateFlow<M3uPlaylistResult?>(null)
+    val m3uPlaylist: StateFlow<M3uPlaylistResult?> = _m3uPlaylist.asStateFlow()
+
+    private val _m3uLoading = MutableStateFlow(false)
+    val m3uLoading: StateFlow<Boolean> = _m3uLoading.asStateFlow()
+
+    private val _m3uError = MutableStateFlow<String?>(null)
+    val m3uError: StateFlow<String?> = _m3uError.asStateFlow()
+
+    private val _selectedLiveCategory = MutableStateFlow<String?>(null)
+    val selectedLiveCategory: StateFlow<String?> = _selectedLiveCategory.asStateFlow()
 
     private val _searching = MutableStateFlow(false)
     val searching: StateFlow<Boolean> = _searching.asStateFlow()
@@ -174,19 +190,28 @@ class SoratoonDesktopController {
             it.name.contains("toonstream", ignoreCase = true) ||
                 (it.sourcePlugin?.contains("toonstream", ignoreCase = true) == true)
         }
-        // Home screen & Search ALWAYS use CastleTV primary; CineTV is #1 backend for playback/download
-        ContentMode.EVERYTHING -> list.firstOrNull { isCastleProvider(it) }
-            ?: list.firstOrNull { isCineTvProvider(it) }
-            ?: list.firstOrNull { isMovieBoxProvider(it) }
+        ContentMode.EVERYTHING -> list.firstOrNull { isMovieBoxProvider(it) }
+        ContentMode.LIVE_CHANNELS -> null
     }
 
     fun setContentMode(mode: ContentMode) {
         if (_contentMode.value == mode) return
         homeJob?.cancel()
+        searchJob?.cancel()
         _homeLoading.value = false
         _contentMode.value = mode
         _homeLists.value = emptyList()
         _searchResults.value = emptyList()
+        _liveSearchResults.value = emptyList()
+        _searching.value = false
+        _selectedLiveCategory.value = null
+
+        if (mode == ContentMode.LIVE_CHANNELS) {
+            val url = RemoteConfigManager.config.value.liveM3uUrl
+                .ifBlank { "https://premiumplugx.live/stb/playlist.php" }
+            loadM3uPlaylist(url)
+            return
+        }
 
         val target = pickProviderForMode(mode, providers.value)
         if (target != null) selectProvider(target)
@@ -194,6 +219,44 @@ class SoratoonDesktopController {
             _selectedProvider.value = null
             retryBootstrap()
         }
+    }
+
+    fun setSelectedLiveCategory(cat: String?) {
+        _selectedLiveCategory.value = cat
+    }
+
+    fun loadM3uPlaylist(url: String) {
+        val clean = url.trim()
+        if (clean.isBlank()) return
+        scope.launch {
+            _m3uLoading.value = true
+            _m3uError.value = null
+            M3uPlaylistLoader.loadPlaylist(clean)
+                .onSuccess { res ->
+                    if (res.allChannels.isEmpty()) _m3uError.value = "No live channels found."
+                    _m3uPlaylist.value = res
+                }
+                .onFailure { err ->
+                    _m3uError.value = err.message ?: "Failed to load live channels"
+                }
+            _m3uLoading.value = false
+        }
+    }
+
+    fun playM3uChannel(ch: M3uChannel) {
+        if (ch.streams.isEmpty()) return
+        _activePlayer.value = DirectPlayPayload(
+            title = ch.name,
+            streams = ch.streams,
+            subtitles = emptyList(),
+            initialIndex = 0,
+            watchId = "live_${ch.name}",
+            posterUrl = ch.logoUrl,
+            data = ch.streams.first().url,
+            pageUrl = "",
+            mode = ContentMode.LIVE_CHANNELS.name,
+            startPositionMs = 0L
+        )
     }
 
     fun selectProvider(provider: MainAPI) {
@@ -265,13 +328,33 @@ class SoratoonDesktopController {
     fun search(query: String) {
         val q = query.trim()
         searchJob?.cancel()
+        val mode = _contentMode.value
+        if (mode == ContentMode.LIVE_CHANNELS) {
+            _searchResults.value = emptyList()
+            _searching.value = false
+            if (q.isBlank()) {
+                _liveSearchResults.value = emptyList()
+                return
+            }
+            val all = _m3uPlaylist.value?.allChannels.orEmpty()
+            _liveSearchResults.value = all.filter { ch ->
+                ch.name.contains(q, true) || ch.group.contains(q, true)
+            }.sortedWith(
+                compareBy<M3uChannel>(
+                    { !it.name.startsWith(q, true) },
+                    { !it.name.contains(q, true) }
+                )
+            )
+            return
+        }
+        _liveSearchResults.value = emptyList()
         if (q.isBlank()) {
             _searchResults.value = emptyList()
             _searching.value = false
             return
         }
-        val targets = _selectedProvider.value?.let { listOf(it) } ?: providers.value
-        if (targets.isEmpty()) return
+        val modeProvider = pickProviderForMode(mode, providers.value) ?: return
+        val targets = listOf(modeProvider)
 
         searchJob = scope.launch {
             _searching.value = true
