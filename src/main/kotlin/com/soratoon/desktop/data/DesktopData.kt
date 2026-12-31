@@ -400,24 +400,41 @@ object DesktopDownloadManager {
         return id
     }
 
+    private val turboHttp: OkHttpClient by lazy {
+        val dispatcher = okhttp3.Dispatcher().apply {
+            maxRequests = 64
+            maxRequestsPerHost = 24
+        }
+        okHttp.newBuilder()
+            .dispatcher(dispatcher)
+            .connectionPool(okhttp3.ConnectionPool(32, 2, TimeUnit.MINUTES))
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(20, TimeUnit.SECONDS)
+            .build()
+    }
+
     private suspend fun downloadDirect(id: String, stream: StreamOption, outFile: File): Long = coroutineScope {
         val totalSize = probeFileSizeBytes(stream)
-        val supportsRange = totalSize > 1024L * 1024L
+        val supportsRange = totalSize > 2L * 1024L * 1024L
         if (supportsRange) {
             updateItem(id) { it.copy(totalBytes = totalSize) }
             RandomAccessFile(outFile, "rw").use { raf ->
                 raf.setLength(totalSize)
                 val channel = raf.channel
-                val threads = 4
+                val threads = 8
                 val part = totalSize / threads
                 val downloaded = AtomicLong(0L)
                 val reporter = launch {
                     var last = 0L
+                    var lastT = System.currentTimeMillis()
                     while (isActive) {
                         delay(500)
+                        val now = System.currentTimeMillis()
+                        val dt = (now - lastT).coerceAtLeast(1L)
                         val cur = downloaded.get()
-                        val spd = ((cur - last) * 2).coerceAtLeast(0L)
+                        val spd = (((cur - last) * 1000L) / dt).coerceAtLeast(0L)
                         last = cur
+                        lastT = now
                         updateItem(id) { it.copy(downloadedBytes = cur, speedBytesPerSec = spd) }
                     }
                 }
@@ -434,19 +451,19 @@ object DesktopDownloadManager {
         } else {
             val req = buildRequest(stream.url, stream)
             var total = 0L
-            okHttp.newCall(req).execute().use { resp ->
+            turboHttp.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) error("HTTP ${resp.code}")
-                val len = resp.body?.contentLength() ?: -1L
+                val len = resp.body.contentLength()
                 if (len > 0) updateItem(id) { it.copy(totalBytes = len) }
-                val body = resp.body?.byteStream() ?: error("Empty body")
-                FileOutputStream(outFile).use { fos ->
-                    val buf = ByteArray(128 * 1024)
+                val body = resp.body.byteStream()
+                java.io.BufferedOutputStream(FileOutputStream(outFile), 256 * 1024).use { bos ->
+                    val buf = ByteArray(256 * 1024)
                     var lastT = System.currentTimeMillis()
                     var lastB = 0L
                     while (true) {
                         val r = body.read(buf)
                         if (r == -1) break
-                        fos.write(buf, 0, r)
+                        bos.write(buf, 0, r)
                         total += r
                         val now = System.currentTimeMillis()
                         if (now - lastT >= 500) {
@@ -455,6 +472,7 @@ object DesktopDownloadManager {
                             updateItem(id) { it.copy(downloadedBytes = total, speedBytesPerSec = spd) }
                         }
                     }
+                    bos.flush()
                 }
             }
             total
@@ -467,16 +485,19 @@ object DesktopDownloadManager {
         while (pos <= end) {
             try {
                 val req = buildRequest(stream.url, stream, "bytes=$pos-$end")
-                okHttp.newCall(req).execute().use { resp ->
+                turboHttp.newCall(req).execute().use { resp ->
                     if (!resp.isSuccessful) error("HTTP ${resp.code}")
-                    val bs = resp.body?.byteStream() ?: error("Empty stream")
-                    val buf = ByteArray(64 * 1024)
+                    val bs = resp.body.byteStream()
+                    val buf = ByteArray(256 * 1024)
                     while (pos <= end) {
                         val r = bs.read(buf)
                         if (r == -1) break
                         val bb = ByteBuffer.wrap(buf, 0, r)
+                        var written = 0
                         synchronized(channel) {
-                            channel.write(bb, pos)
+                            while (bb.hasRemaining()) {
+                                written += channel.write(bb, pos + written)
+                            }
                         }
                         pos += r
                         counter.addAndGet(r.toLong())
@@ -484,26 +505,39 @@ object DesktopDownloadManager {
                 }
             } catch (t: Throwable) {
                 attempts++
-                if (attempts > 4) throw t
-                Thread.sleep(600L * attempts)
+                if (attempts > 5) throw t
+                Thread.sleep(500L * attempts)
             }
         }
     }
 
-    private suspend fun downloadHls(id: String, stream: StreamOption, outFile: File): Long {
-        val m3u8Text = okHttp.newCall(buildRequest(stream.url, stream)).execute().use { resp ->
+    private suspend fun downloadHls(id: String, stream: StreamOption, outFile: File): Long = coroutineScope {
+        val m3u8Text = turboHttp.newCall(buildRequest(stream.url, stream)).execute().use { resp ->
             if (!resp.isSuccessful) error("HLS HTTP ${resp.code}")
-            resp.body?.string().orEmpty()
+            resp.body.string()
         }
         val baseUri = URI(stream.url)
         val lines = m3u8Text.lines().map { it.trim() }.filter { it.isNotBlank() }
         val subUrl = if (lines.any { it.startsWith("#EXT-X-STREAM-INF") }) {
-            val firstUri = lines.firstOrNull { !it.startsWith("#") }
-            if (firstUri != null) baseUri.resolve(firstUri).toString() else stream.url
+            // Pick highest bandwidth variant playlist when master playlist is given
+            var bestBw = -1L
+            var bestUri: String? = null
+            for (i in lines.indices) {
+                if (lines[i].startsWith("#EXT-X-STREAM-INF")) {
+                    val bw = Regex("""BANDWIDTH=(\d+)""").find(lines[i])?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
+                    val next = lines.drop(i + 1).firstOrNull { !it.startsWith("#") }
+                    if (next != null && bw >= bestBw) {
+                        bestBw = bw
+                        bestUri = next
+                    }
+                }
+            }
+            val chosen = bestUri ?: lines.firstOrNull { !it.startsWith("#") }
+            if (chosen != null) baseUri.resolve(chosen).toString() else stream.url
         } else stream.url
 
         val mediaText = if (subUrl != stream.url) {
-            okHttp.newCall(buildRequest(subUrl, stream)).execute().use { it.body?.string().orEmpty() }
+            turboHttp.newCall(buildRequest(subUrl, stream)).execute().use { it.body.string() }
         } else m3u8Text
 
         val segBase = URI(subUrl)
@@ -511,19 +545,81 @@ object DesktopDownloadManager {
             .map { segBase.resolve(it).toString() }
         if (segs.isEmpty()) error("No HLS segments found")
 
-        var total = 0L
-        FileOutputStream(outFile).use { fos ->
-            segs.forEachIndexed { idx, segUrl ->
-                val bytes = okHttp.newCall(buildRequest(segUrl, stream)).execute().use { resp ->
-                    resp.body?.bytes() ?: ByteArray(0)
-                }
-                fos.write(bytes)
-                total += bytes.size
-                val estTotal = if (idx > 0) (total * segs.size) / (idx + 1) else total
-                updateItem(id) { it.copy(downloadedBytes = total, totalBytes = estTotal) }
+        val tempDir = File(outFile.parentFile, ".hls_${id.take(12)}").apply { mkdirs() }
+        val totalBytes = AtomicLong(0L)
+        val doneCount = AtomicLong(0L)
+        val sem = kotlinx.coroutines.sync.Semaphore(16)
+
+        val reporter = launch {
+            var lastBytes = 0L
+            var lastT = System.currentTimeMillis()
+            while (isActive) {
+                delay(500)
+                val now = System.currentTimeMillis()
+                val dt = (now - lastT).coerceAtLeast(1L)
+                val cur = totalBytes.get()
+                val done = doneCount.get()
+                val spd = (((cur - lastBytes) * 1000L) / dt).coerceAtLeast(0L)
+                val est = if (done > 0L) (cur * segs.size) / done else cur
+                lastBytes = cur
+                lastT = now
+                updateItem(id) { it.copy(downloadedBytes = cur, totalBytes = est, speedBytesPerSec = spd) }
             }
         }
-        return total
+
+        try {
+            val segFiles = segs.mapIndexed { idx, segUrl ->
+                async(Dispatchers.IO) {
+                    sem.acquire()
+                    try {
+                        val f = File(tempDir, "%05d.seg".format(idx))
+                        var attempts = 0
+                        while (true) {
+                            try {
+                                val bytes = turboHttp.newCall(buildRequest(segUrl, stream)).execute().use { resp ->
+                                    if (!resp.isSuccessful) error("SEG HTTP ${resp.code}")
+                                    resp.body.bytes()
+                                }
+                                f.writeBytes(bytes)
+                                totalBytes.addAndGet(bytes.size.toLong())
+                                doneCount.incrementAndGet()
+                                break
+                            } catch (t: Throwable) {
+                                attempts++
+                                if (attempts > 4) throw t
+                                delay(400L * attempts)
+                            }
+                        }
+                        f
+                    } finally {
+                        sem.release()
+                    }
+                }
+            }.awaitAll()
+
+            reporter.cancel()
+
+            // Merge segments in order with large buffered stream
+            var merged = 0L
+            java.io.BufferedOutputStream(FileOutputStream(outFile), 256 * 1024).use { bos ->
+                val buf = ByteArray(256 * 1024)
+                for (f in segFiles) {
+                    f.inputStream().use { fis ->
+                        while (true) {
+                            val r = fis.read(buf)
+                            if (r == -1) break
+                            bos.write(buf, 0, r)
+                            merged += r
+                        }
+                    }
+                }
+                bos.flush()
+            }
+            merged
+        } finally {
+            reporter.cancel()
+            runCatching { tempDir.deleteRecursively() }
+        }
     }
 
     fun cancelDownload(id: String) {

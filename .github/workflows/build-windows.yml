@@ -5,9 +5,6 @@ on:
     branches: [ main ]
   workflow_dispatch:
 
-permissions:
-  contents: write
-
 jobs:
   build-windows:
     runs-on: windows-latest
@@ -30,17 +27,3 @@ jobs:
           path: |
             build/compose/binaries/main/exe/*.exe
             build/compose/binaries/main/msi/*.msi
-
-      - name: Publish to GitHub Release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        shell: pwsh
-        run: |
-          $tag = "v1.0.10"
-          $files = Get-ChildItem "build/compose/binaries/main/exe/*.exe", "build/compose/binaries/main/msi/*.msi" | ForEach-Object { $_.FullName }
-          gh release view $tag --repo ${{ github.repository }} 2>$null
-          if ($LASTEXITCODE -ne 0) {
-            gh release create $tag $files --repo ${{ github.repository }} --title "SORATOON Windows $tag" --notes "SORATOON Desktop for Windows (EXE & MSI installers)."
-          } else {
-            gh release upload $tag $files --repo ${{ github.repository }} --clobber
-          }

@@ -174,8 +174,9 @@ class SoratoonDesktopController {
             it.name.contains("toonstream", ignoreCase = true) ||
                 (it.sourcePlugin?.contains("toonstream", ignoreCase = true) == true)
         }
-        ContentMode.EVERYTHING -> list.firstOrNull { isCineTvProvider(it) }
-            ?: list.firstOrNull { isCastleProvider(it) }
+        // Home screen & Search ALWAYS use CastleTV primary; CineTV is #1 backend for playback/download
+        ContentMode.EVERYTHING -> list.firstOrNull { isCastleProvider(it) }
+            ?: list.firstOrNull { isCineTvProvider(it) }
             ?: list.firstOrNull { isMovieBoxProvider(it) }
     }
 
@@ -453,11 +454,27 @@ class SoratoonDesktopController {
             val pTag = backendSourceTag(provider)
             val pOpts = pMedia?.let { mapLinks(it, pTag) }.orEmpty()
             val seen = hashSetOf<String>()
-            val combined = buildList {
-                pOpts.forEach { if (seen.add(it.url)) add(it) }
+            // Playback priority in EVERYTHING mode: CineTV (1st) -> CastleTV (2nd) -> MovieBox (3rd)
+            val allGroups = buildList {
+                add(provider to pOpts)
                 for ((bk, bRes) in bResults) {
                     val bMedia = bRes?.getOrNull() ?: continue
-                    mapLinks(bMedia, backendSourceTag(bk)).forEach { if (seen.add(it.url)) add(it) }
+                    add(bk to mapLinks(bMedia, backendSourceTag(bk)))
+                }
+            }
+            val orderedGroups = if (mode == ContentMode.EVERYTHING.name) {
+                allGroups.sortedBy { (p, _) ->
+                    when {
+                        isCineTvProvider(p) -> 0
+                        isCastleProvider(p) -> 1
+                        isMovieBoxProvider(p) -> 2
+                        else -> 3
+                    }
+                }
+            } else allGroups
+            val combined = buildList {
+                for ((_, opts) in orderedGroups) {
+                    opts.forEach { if (seen.add(it.url)) add(it) }
                 }
             }
             if (combined.isEmpty()) {
@@ -470,10 +487,10 @@ class SoratoonDesktopController {
                     }
                 }
                 val pref = AppSettings.defaultQuality.value.toIntOrNull()
-                val idx = if (pOpts.isNotEmpty()) {
-                    (if (pref != null) (0 until pOpts.size).firstOrNull { combined[it].quality == pref } else null)
-                        ?: (0 until pOpts.size).maxByOrNull { combined[it].quality } ?: 0
-                } else 0
+                val idx = (if (pref != null) combined.indexOfFirst { it.quality == pref }.takeIf { it >= 0 } else null)
+                    ?: (combined.indices.firstOrNull { combined[it].label.contains("CineTV", true) }
+                        ?: combined.indices.maxByOrNull { combined[it].quality }
+                        ?: 0)
                 val watchId = data.ifBlank { title }
                 _extractState.value = null
                 _activePlayer.value = DirectPlayPayload(
@@ -544,13 +561,29 @@ class SoratoonDesktopController {
             }
 
             val seen = hashSetOf<String>()
-            val finalOpts = buildList {
-                pOpts.forEach { if (seen.add(it.url)) add(it) }
+            val allDownloadGroups = buildList {
+                add(provider to pOpts)
                 for ((bk, bRes) in bResults) {
                     val bTag = backendSourceTag(bk)
-                    bRes?.getOrNull()?.let { buildOpts(it) }?.map {
+                    val opts = bRes?.getOrNull()?.let { buildOpts(it) }?.map {
                         if (!it.label.contains(bTag, true)) it.copy(label = "$bTag • ${it.label}") else it
-                    }?.forEach { if (seen.add(it.url)) add(it) }
+                    }.orEmpty()
+                    add(bk to opts)
+                }
+            }
+            val sortedDownloadGroups = if (_contentMode.value == ContentMode.EVERYTHING) {
+                allDownloadGroups.sortedBy { (p, _) ->
+                    when {
+                        isCineTvProvider(p) -> 0
+                        isCastleProvider(p) -> 1
+                        isMovieBoxProvider(p) -> 2
+                        else -> 3
+                    }
+                }
+            } else allDownloadGroups
+            val finalOpts = buildList {
+                for ((_, opts) in sortedDownloadGroups) {
+                    opts.forEach { if (seen.add(it.url)) add(it) }
                 }
             }
             if (finalOpts.isNotEmpty()) {
